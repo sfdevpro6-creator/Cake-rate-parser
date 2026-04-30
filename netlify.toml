@@ -1,0 +1,23 @@
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+  # Background functions get 15 min, regular get 10s default
+  # Standard functions max 26s. Use background fn for parser if needed.
+
+[functions."parse-rate-sheet"]
+  # Long-running parse needs extended timeout
+  # Note: Pro plan allows 26s sync, or use *-background.js suffix for 15min async
+  timeout = 26
+
+[[redirects]]
+  from = "/api/parse"
+  to = "/.netlify/functions/parse-rate-sheet"
+  status = 200
+
+[[redirects]]
+  from = "/api/recent"
+  to = "/.netlify/functions/recent-sheets"
+  status = 200
