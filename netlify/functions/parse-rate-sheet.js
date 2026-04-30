@@ -4,7 +4,7 @@
 const { PDFDocument } = require('pdf-lib');
 
 const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
-const ANTHROPIC_MODEL = 'claude-opus-4-7';
+const ANTHROPIC_MODEL = 'claude-sonnet-4-6';
 
 // ==================== HANDLER ====================
 exports.handler = async (event) => {
@@ -81,8 +81,9 @@ async function splitPdf(pdfBase64) {
 
 // ==================== CLAUDE PARSING ====================
 async function parseAllPages(pages) {
-  // Parallel parse with concurrency cap to avoid rate limits
-  const CONCURRENCY = 8;
+  // Sonnet has higher rate limits than Opus and is faster.
+  // 6 concurrent at ~25k tokens/page = 150k tokens in flight, well under Sonnet's limits.
+  const CONCURRENCY = 6;
   const results = new Array(pages.length);
   let cursor = 0;
 
@@ -91,7 +92,7 @@ async function parseAllPages(pages) {
       const idx = cursor++;
       const page = pages[idx];
       try {
-        results[idx] = await parsePage(page);
+        results[idx] = await parsePageWithRetry(page);
       } catch (err) {
         console.error(`Page ${page.pageNumber} parse failed:`, err.message);
         results[idx] = { pageNumber: page.pageNumber, error: err.message, programs: [] };
@@ -101,6 +102,26 @@ async function parseAllPages(pages) {
 
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   return results;
+}
+
+async function parsePageWithRetry(page, maxAttempts = 4) {
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await parsePage(page);
+    } catch (err) {
+      lastErr = err;
+      // Retry only on 429 (rate limit) or 529 (overloaded)
+      if (!/^Claude API (429|529)/.test(err.message)) throw err;
+      // Exponential backoff with jitter: 2s, 5s, 11s
+      const baseMs = 2000 * Math.pow(2, attempt - 1);
+      const jitter = Math.random() * 1000;
+      const waitMs = baseMs + jitter;
+      console.warn(`Page ${page.pageNumber} hit rate limit (attempt ${attempt}/${maxAttempts}), waiting ${Math.round(waitMs)}ms`);
+      await new Promise(r => setTimeout(r, waitMs));
+    }
+  }
+  throw lastErr;
 }
 
 async function parsePage(page) {
