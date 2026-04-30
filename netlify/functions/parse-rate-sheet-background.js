@@ -1,63 +1,109 @@
-// netlify/functions/parse-rate-sheet.js
-// Receives PDF, splits per page, parses each via Claude, upserts to Salesforce.
+// netlify/functions/parse-rate-sheet-background.js
+// BACKGROUND function (15 min timeout). Returns 202 immediately to caller.
+// Writes progress to Rate_Sheet__c.Status__c throughout so frontend can poll.
 
 const { PDFDocument } = require('pdf-lib');
 
 const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_MODEL = 'claude-sonnet-4-6';
 
-// ==================== HANDLER ====================
 exports.handler = async (event) => {
   if (event.httpMethod !== 'POST') {
-    return resp(405, { error: 'Method not allowed' });
+    return { statusCode: 405, body: JSON.stringify({ error: 'Method not allowed' }) };
   }
 
   let payload;
   try {
     payload = JSON.parse(event.body);
   } catch {
-    return resp(400, { error: 'Invalid JSON' });
+    return { statusCode: 400, body: JSON.stringify({ error: 'Invalid JSON' }) };
   }
 
-  const { fileName, pdfBase64 } = payload;
-  if (!pdfBase64) return resp(400, { error: 'Missing pdfBase64' });
-
-  try {
-    console.log(`[${fileName}] Starting parse`);
-
-    // 1. Split PDF into single-page PDFs
-    const pages = await splitPdf(pdfBase64);
-    console.log(`[${fileName}] Split into ${pages.length} pages`);
-
-    // 2. Parse all pages in parallel through Claude
-    const parsedPages = await parseAllPages(pages);
-    console.log(`[${fileName}] Parsed ${parsedPages.length} pages`);
-
-    // 3. Merge into a single sheet structure
-    const sheet = mergePages(parsedPages, fileName);
-    console.log(`[${fileName}] Merged: ${sheet.programs.length} programs, ${countLines(sheet)} lines`);
-
-    // 4. Auth to Salesforce
-    const sf = await authSalesforce();
-    console.log(`[${fileName}] Authenticated to Salesforce`);
-
-    // 5. Upsert all records
-    const upsertResult = await upsertToSalesforce(sf, sheet, pdfBase64, fileName);
-    console.log(`[${fileName}] Upsert complete:`, upsertResult);
-
-    return resp(200, {
-      success: true,
-      sheetDate: sheet.sheetDate,
-      sheetId: upsertResult.sheetId,
-      programsCount: sheet.programs.length,
-      linesCount: upsertResult.linesCount,
-      adjustmentsCount: upsertResult.adjustmentsCount
-    });
-  } catch (err) {
-    console.error(`[${fileName}] FAILED:`, err);
-    return resp(500, { error: err.message || 'Parse failed', stack: err.stack });
+  const { fileName, pdfBase64, sheetExternalKey } = payload;
+  if (!pdfBase64 || !sheetExternalKey) {
+    return { statusCode: 400, body: JSON.stringify({ error: 'Missing pdfBase64 or sheetExternalKey' }) };
   }
+
+  // Run the full pipeline async (don't await on the response)
+  // Background function will keep running after this return
+  runPipeline({ fileName, pdfBase64, sheetExternalKey }).catch(err => {
+    console.error(`[${sheetExternalKey}] PIPELINE FAILED:`, err);
+  });
+
+  // Background functions auto-return 202; we just acknowledge
+  return { statusCode: 202, body: JSON.stringify({ accepted: true, sheetExternalKey }) };
 };
+
+async function runPipeline({ fileName, pdfBase64, sheetExternalKey }) {
+  let sf;
+  try {
+    console.log(`[${sheetExternalKey}] Pipeline start`);
+
+    // Auth first so we can write status updates
+    sf = await authSalesforce();
+    await updateStatus(sf, sheetExternalKey, 'Splitting', null, fileName);
+
+    // 1. Split PDF
+    const pages = await splitPdf(pdfBase64);
+    console.log(`[${sheetExternalKey}] Split into ${pages.length} pages`);
+    await updateStatus(sf, sheetExternalKey, 'Parsing', `Split into ${pages.length} pages`);
+
+    // 2. Parse pages in parallel
+    const parsedPages = await parseAllPages(pages);
+    const failedPages = parsedPages.filter(p => p.error).length;
+    console.log(`[${sheetExternalKey}] Parsed ${parsedPages.length} pages (${failedPages} failed)`);
+    await updateStatus(sf, sheetExternalKey, 'Merging', `Parsed ${parsedPages.length - failedPages}/${parsedPages.length} pages`);
+
+    // 3. Merge
+    const sheet = mergePages(parsedPages, fileName);
+    console.log(`[${sheetExternalKey}] Merged: ${sheet.programs.length} programs`);
+    await updateStatus(sf, sheetExternalKey, 'Upserting', `${sheet.programs.length} programs found`);
+
+    // 4. Upsert
+    const result = await upsertToSalesforce(sf, sheet, pdfBase64, fileName, sheetExternalKey);
+    console.log(`[${sheetExternalKey}] Upsert complete:`, result);
+
+    // 5. Final status
+    await updateStatus(sf, sheetExternalKey, 'Parsed',
+      `${sheet.programs.length} programs, ${result.linesCount} lines, ${result.adjustmentsCount} adjustments`);
+
+    console.log(`[${sheetExternalKey}] DONE`);
+  } catch (err) {
+    console.error(`[${sheetExternalKey}] ERROR:`, err);
+    if (sf) {
+      try {
+        await updateStatus(sf, sheetExternalKey, 'Failed', err.message?.slice(0, 200) || 'Unknown error');
+      } catch (e) {
+        console.error('Failed to write error status:', e);
+      }
+    }
+  }
+}
+
+// ==================== STATUS UPDATES ====================
+async function updateStatus(sf, sheetExternalKey, status, statusDetail, fileName) {
+  const body = { Status__c: status };
+  if (statusDetail !== undefined) body.Parse_Error__c = statusDetail;
+  if (fileName) body.Source_File_Name__c = fileName;
+  // Also set Sheet_Date__c if creating fresh - extract from key (YYYY-MM-DD_HHMM)
+  const datePart = sheetExternalKey.split('_')[0];
+  body.Sheet_Date__c = datePart;
+  body.Sheet_External_Key__c = sheetExternalKey;
+
+  const url = `${sf.instanceUrl}/services/data/v62.0/sobjects/Rate_Sheet__c/Sheet_External_Key__c/${encodeURIComponent(sheetExternalKey)}`;
+  const r = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': `Bearer ${sf.accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) {
+    const txt = await r.text();
+    console.error(`Status update failed (${status}): ${r.status} ${txt}`);
+  }
+}
 
 // ==================== PDF SPLITTING ====================
 async function splitPdf(pdfBase64) {
@@ -65,28 +111,21 @@ async function splitPdf(pdfBase64) {
   const sourceDoc = await PDFDocument.load(pdfBytes);
   const pageCount = sourceDoc.getPageCount();
   const pages = [];
-
   for (let i = 0; i < pageCount; i++) {
     const newDoc = await PDFDocument.create();
     const [copiedPage] = await newDoc.copyPages(sourceDoc, [i]);
     newDoc.addPage(copiedPage);
     const newBytes = await newDoc.save();
-    pages.push({
-      pageNumber: i + 1,
-      base64: Buffer.from(newBytes).toString('base64')
-    });
+    pages.push({ pageNumber: i + 1, base64: Buffer.from(newBytes).toString('base64') });
   }
   return pages;
 }
 
 // ==================== CLAUDE PARSING ====================
 async function parseAllPages(pages) {
-  // Sonnet has higher rate limits than Opus and is faster.
-  // 6 concurrent at ~25k tokens/page = 150k tokens in flight, well under Sonnet's limits.
   const CONCURRENCY = 6;
   const results = new Array(pages.length);
   let cursor = 0;
-
   async function worker() {
     while (cursor < pages.length) {
       const idx = cursor++;
@@ -99,7 +138,6 @@ async function parseAllPages(pages) {
       }
     }
   }
-
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   return results;
 }
@@ -111,13 +149,11 @@ async function parsePageWithRetry(page, maxAttempts = 4) {
       return await parsePage(page);
     } catch (err) {
       lastErr = err;
-      // Retry only on 429 (rate limit) or 529 (overloaded)
       if (!/^Claude API (429|529)/.test(err.message)) throw err;
-      // Exponential backoff with jitter: 2s, 5s, 11s
       const baseMs = 2000 * Math.pow(2, attempt - 1);
       const jitter = Math.random() * 1000;
       const waitMs = baseMs + jitter;
-      console.warn(`Page ${page.pageNumber} hit rate limit (attempt ${attempt}/${maxAttempts}), waiting ${Math.round(waitMs)}ms`);
+      console.warn(`Page ${page.pageNumber} rate limit (attempt ${attempt}), waiting ${Math.round(waitMs)}ms`);
       await new Promise(r => setTimeout(r, waitMs));
     }
   }
@@ -128,7 +164,6 @@ async function parsePage(page) {
   const prompt = buildPagePrompt(page.pageNumber);
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set');
-
   const response = await fetch(ANTHROPIC_API_URL, {
     method: 'POST',
     headers: {
@@ -142,21 +177,16 @@ async function parsePage(page) {
       messages: [{
         role: 'user',
         content: [
-          {
-            type: 'document',
-            source: { type: 'base64', media_type: 'application/pdf', data: page.base64 }
-          },
+          { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: page.base64 } },
           { type: 'text', text: prompt }
         ]
       }]
     })
   });
-
   if (!response.ok) {
     const errText = await response.text();
     throw new Error(`Claude API ${response.status}: ${errText.slice(0, 500)}`);
   }
-
   const data = await response.json();
   const text = data.content?.[0]?.text || '';
   const json = extractJson(text);
@@ -166,99 +196,66 @@ async function parsePage(page) {
 function buildPagePrompt(pageNumber) {
   return `You are parsing page ${pageNumber} of a Cake Mortgage rate sheet PDF.
 
-Extract ALL data from this page into the JSON structure below. Be exhaustive — every rate, every adjustment, every cell.
+Extract ALL data from this page into the JSON structure below. Be exhaustive.
 
-Return ONLY valid JSON with no markdown fences, no preamble, no explanation. The structure:
+Return ONLY valid JSON with no markdown fences, no preamble. Structure:
 
 {
-  "sheetDate": "YYYY-MM-DD",          // effective date from the sheet (only required on page 1, optional on others)
-  "sheetTime": "9:05 AM PT",          // time stamp on the sheet (page 1 only)
-  "lockCutOff": "5 PM",               // lock cut off time (page 1 only)
-  "metadata": [                       // page 1 only: lender fees, loan limits, county limits, holidays, etc.
-    {
-      "type": "Lender Fee | Agency Loan Limit | High Balance County Limit | Federal Holiday | ACH Adjustment | Lock Policy | Turn Time | Other",
-      "label": "Agency",              // e.g. "Agency", "Los Angeles", "1 Unit Contiguous States"
-      "subLabel": "Contiguous States", // e.g. for loan limits: which column
-      "numericValue": 1175,           // numeric value if applicable
-      "textValue": "+12.5 bps",       // text value if applicable
-      "dateValue": "2026-12-25"       // date value if applicable
-    }
+  "sheetDate": "YYYY-MM-DD",
+  "sheetTime": "9:05 AM PT",
+  "lockCutOff": "5 PM",
+  "metadata": [
+    { "type": "Lender Fee | Agency Loan Limit | High Balance County Limit | Federal Holiday | ACH Adjustment | Lock Policy | Turn Time | Other",
+      "label": "Agency", "subLabel": "Contiguous States",
+      "numericValue": 1175, "textValue": "+12.5 bps", "dateValue": "2026-12-25" }
   ],
   "programs": [
     {
-      "programName": "Cheese Cake - NonQM Full/Alt Doc",  // exact program name as printed
+      "programName": "Cheese Cake - NonQM Full/Alt Doc",
       "programCategory": "Agency | Government | NonQM Full Doc | NonQM Alt Doc | DSCR | Foreign National | Closed End Seconds | Other",
       "occupancy": "Owner Occupied | Non-Owner Occupied | N/A",
-      "docType": "Full Doc | Alt Doc | Bank Statement | DSCR | Foreign National | etc.",
-      "maxPrice": -1.125,             // if shown
-      "minPrice": 4.000,              // if shown
-      "minFico": 620,                 // if shown
-      "maxLtv": 90,                   // if shown
-      "maxLoanAmount": 3500000,       // if shown
-      "armIndex": "SOFR 30 Day Avg",  // if shown
-      "armMargin": 5.000,             // if shown
-      "notes": "any program-level notes",
+      "docType": "Full Doc | Alt Doc | Bank Statement | DSCR | etc.",
+      "maxPrice": -1.125, "minPrice": 4.000, "minFico": 620, "maxLtv": 90, "maxLoanAmount": 3500000,
+      "armIndex": "SOFR 30 Day Avg", "armMargin": 5.000, "notes": "",
       "rateLines": [
-        {
-          "noteRate": 7.125,           // the rate value down the rows
-          "product": "30 Yr Fixed | 20 Yr Fixed | 15 Yr Fixed | 10 Yr Fixed | 40 Yr Fixed | 5/1 ARM | 7/1 ARM | 5/6 ARM | 7/6 ARM | 10/6 ARM | 5/6 40Yr ARM | 7/6 40Yr ARM | 30/15 Yr Balloon | 40/15 Yr Balloon | FHA 30 Yr Fixed | FHA 30 Yr High Balance | FHA 15 Yr | VA 30 Yr Fixed | Other",
-          "lockPeriodDays": 30,        // 15, 30, 45, or 60
-          "price": -3.509,             // the price value (rebate negative, cost positive)
-          "pppTerm": "3 Yr Prepay"     // optional, only for DSCR programs that split by PPP
-        }
+        { "noteRate": 7.125,
+          "product": "30 Yr Fixed | 5/6 ARM | 7/6 ARM | etc.",
+          "lockPeriodDays": 30, "price": -3.509, "pppTerm": "3 Yr Prepay" }
       ],
       "adjustments": [
-        {
-          "category": "FICO x LTV - Purchase | FICO x LTV - Rate Term Refi | FICO x LTV - Cash Out | FICO x LTV - Combined | FICO x LTV - DSCR | Loan Amount | Property Type | Occupancy | Loan Purpose | DTI | State | Doc Type | DSCR Ratio | Citizenship | Credit Event | Housing History | Prepayment Penalty | Lock Extension | Loan Feature | Other",
-          "rowLabel": "760-779",       // row header (FICO band, loan amount range, property type, etc.)
-          "columnLabel": "75.01 - 80.00", // column header (LTV band) — null for flat adjusters
-          "value": 0.875,              // adjustment value, negative for credit
-          "isNA": false,               // true if cell shows NA
-          "notes": ""
-        }
+        { "category": "FICO x LTV - Purchase | FICO x LTV - Cash Out | Loan Amount | Property Type | Occupancy | DTI | State | Doc Type | DSCR Ratio | Citizenship | Credit Event | Housing History | Prepayment Penalty | Lock Extension | Loan Feature | Other",
+          "rowLabel": "760-779", "columnLabel": "75.01 - 80.00",
+          "value": 0.875, "isNA": false, "notes": "" }
       ]
     }
   ]
 }
 
-CRITICAL RULES:
-- Return ONLY the JSON object — no \`\`\`json fences, no commentary
+CRITICAL:
+- Return ONLY JSON, no fences, no commentary
 - Numbers in parentheses like "(3.509)" are NEGATIVE: -3.509
-- Cells showing "NA" or "N/A" should have isNA: true and value: null
-- Empty cells should be omitted entirely (don't create records for blank cells)
-- The sheet has multiple programs per page sometimes — extract ALL of them
-- Some pages have only adjustment grids without rate lines — that's fine, set rateLines: []
-- If the page is purely informational (page 1) with no programs, set programs: []
-- For FICO x LTV grids: rowLabel is the FICO band, columnLabel is the LTV band, both as printed on the sheet
-- For flat adjusters (loan amount, occupancy, etc.): rowLabel is the adjustment name, columnLabel can be null
-- The sheet date is on every page in the top right — extract it consistently as YYYY-MM-DD`;
+- Cells showing "NA" -> isNA: true, value: null
+- Empty cells -> omit entirely
+- Extract ALL programs on the page
+- Pages with only adjustment grids -> rateLines: []
+- Page 1 (informational) with no programs -> programs: []
+- For FICO x LTV grids: rowLabel = FICO band, columnLabel = LTV band
+- For flat adjusters: rowLabel = adjustment name, columnLabel = null
+- Sheet date in top-right of every page, format YYYY-MM-DD`;
 }
 
 function extractJson(text) {
-  // Strip markdown fences if Claude added them despite instructions
   let cleaned = text.trim();
   cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '');
-  // Find first { and last }
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace === -1 || lastBrace === -1) {
-    throw new Error('No JSON object found in Claude response');
-  }
-  const jsonStr = cleaned.slice(firstBrace, lastBrace + 1);
-  return JSON.parse(jsonStr);
+  if (firstBrace === -1 || lastBrace === -1) throw new Error('No JSON in response');
+  return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
 }
 
 // ==================== MERGE ====================
 function mergePages(parsedPages, fileName) {
-  const sheet = {
-    sheetDate: null,
-    sheetTime: null,
-    lockCutOff: null,
-    fileName,
-    metadata: [],
-    programs: []
-  };
-
+  const sheet = { sheetDate: null, sheetTime: null, lockCutOff: null, fileName, metadata: [], programs: [] };
   for (const page of parsedPages) {
     if (page.error) continue;
     if (!sheet.sheetDate && page.sheetDate) sheet.sheetDate = page.sheetDate;
@@ -269,66 +266,39 @@ function mergePages(parsedPages, fileName) {
       page.programs.forEach(p => sheet.programs.push({ ...p, pageNumber: page.pageNumber }));
     }
   }
-
-  if (!sheet.sheetDate) {
-    throw new Error('Could not extract sheet date from any page');
-  }
+  if (!sheet.sheetDate) throw new Error('Could not extract sheet date');
   return sheet;
 }
 
-function countLines(sheet) {
-  return sheet.programs.reduce((sum, p) => sum + (p.rateLines?.length || 0), 0);
-}
-
-// ==================== SALESFORCE AUTH ====================
+// ==================== SALESFORCE ====================
 async function authSalesforce() {
   const clientId = process.env.SF_CLIENT_ID;
   const clientSecret = process.env.SF_CLIENT_SECRET;
   const loginUrl = process.env.SF_LOGIN_URL || 'https://cakemortgage.my.salesforce.com';
-
-  if (!clientId || !clientSecret) {
-    throw new Error('SF_CLIENT_ID and SF_CLIENT_SECRET must be set');
-  }
-
-  const tokenResponse = await fetch(`${loginUrl}/services/oauth2/token`, {
+  if (!clientId || !clientSecret) throw new Error('SF credentials not set');
+  const r = await fetch(`${loginUrl}/services/oauth2/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'client_credentials',
-      client_id: clientId,
-      client_secret: clientSecret
-    })
+    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret })
   });
-
-  if (!tokenResponse.ok) {
-    const txt = await tokenResponse.text();
-    throw new Error(`SF auth failed: ${tokenResponse.status} ${txt}`);
-  }
-
-  const data = await tokenResponse.json();
-  return {
-    accessToken: data.access_token,
-    instanceUrl: data.instance_url
-  };
+  if (!r.ok) throw new Error(`SF auth failed: ${r.status} ${await r.text()}`);
+  const data = await r.json();
+  return { accessToken: data.access_token, instanceUrl: data.instance_url };
 }
 
-// ==================== SALESFORCE UPSERT ====================
-async function upsertToSalesforce(sf, sheet, pdfBase64, fileName) {
-  const sheetExternalKey = buildSheetKey(sheet.sheetDate, sheet.sheetTime);
-
-  // 1. Upsert Rate_Sheet__c parent
+async function upsertToSalesforce(sf, sheet, pdfBase64, fileName, sheetExternalKey) {
+  // Sheet record already exists from initial status update; just patch with full data
   const sheetBody = {
     Sheet_Date__c: sheet.sheetDate,
     Sheet_Time__c: sheet.sheetTime || null,
     Lock_Cut_Off__c: sheet.lockCutOff || null,
     Source_File_Name__c: fileName,
-    Status__c: 'Parsed',
     Sheet_External_Key__c: sheetExternalKey
   };
   const sheetResult = await sfUpsert(sf, 'Rate_Sheet__c', 'Sheet_External_Key__c', sheetExternalKey, sheetBody);
   const sheetId = sheetResult.id;
 
-  // 2. Upsert all Rate_Program__c records, capture id map
+  // Upsert programs (sequential to capture IDs)
   const programIdMap = {};
   for (const program of sheet.programs) {
     const programSlug = slugify(program.programName);
@@ -354,8 +324,9 @@ async function upsertToSalesforce(sf, sheet, pdfBase64, fileName) {
     programIdMap[programKey] = result.id;
   }
 
-  // 3. Upsert all Rate_Line__c records via Composite API (batches of 200)
+  // Build line/adjustment/metadata records
   const allLines = [];
+  const allAdjustments = [];
   for (const program of sheet.programs) {
     const programSlug = slugify(program.programName);
     const programKey = `${sheetExternalKey}_${programSlug}`;
@@ -365,47 +336,28 @@ async function upsertToSalesforce(sf, sheet, pdfBase64, fileName) {
       const compareKey = `${programSlug}_${line.product || 'X'}_${line.noteRate}_${line.lockPeriodDays}_${line.pppTerm || 'X'}`;
       allLines.push({
         attributes: { type: 'Rate_Line__c' },
-        Rate_Program__c: programId,
-        Rate_Sheet_Lookup__c: sheetId,
-        Sheet_Date__c: sheet.sheetDate,
-        Note_Rate__c: line.noteRate,
-        Product__c: line.product || 'Other',
-        Lock_Period_Days__c: line.lockPeriodDays,
-        Price__c: line.price ?? null,
+        Rate_Program__c: programId, Rate_Sheet_Lookup__c: sheetId, Sheet_Date__c: sheet.sheetDate,
+        Note_Rate__c: line.noteRate, Product__c: line.product || 'Other',
+        Lock_Period_Days__c: line.lockPeriodDays, Price__c: line.price ?? null,
         PPP_Term__c: line.pppTerm || null,
-        Line_External_Key__c: lineKey.slice(0, 200),
-        Compare_Key__c: compareKey.slice(0, 150)
+        Line_External_Key__c: lineKey.slice(0, 200), Compare_Key__c: compareKey.slice(0, 150)
       });
     }
-  }
-
-  // 4. Upsert all Rate_Adjustment__c records
-  const allAdjustments = [];
-  for (const program of sheet.programs) {
-    const programSlug = slugify(program.programName);
-    const programKey = `${sheetExternalKey}_${programSlug}`;
-    const programId = programIdMap[programKey];
     for (const adj of (program.adjustments || [])) {
       const adjKey = `${programKey}_${slugify(adj.category)}_${slugify(adj.rowLabel)}_${slugify(adj.columnLabel || 'X')}`;
       const compareKey = `${programSlug}_${slugify(adj.category)}_${slugify(adj.rowLabel)}_${slugify(adj.columnLabel || 'X')}`;
       allAdjustments.push({
         attributes: { type: 'Rate_Adjustment__c' },
-        Rate_Program__c: programId,
-        Rate_Sheet_Lookup__c: sheetId,
-        Sheet_Date__c: sheet.sheetDate,
+        Rate_Program__c: programId, Rate_Sheet_Lookup__c: sheetId, Sheet_Date__c: sheet.sheetDate,
         Adjustment_Category__c: adj.category || 'Other',
         Row_Label__c: (adj.rowLabel || '').slice(0, 100),
         Column_Label__c: (adj.columnLabel || '').slice(0, 100),
-        Adjustment_Value__c: adj.value ?? null,
-        Is_NA__c: adj.isNA === true,
+        Adjustment_Value__c: adj.value ?? null, Is_NA__c: adj.isNA === true,
         Notes__c: (adj.notes || '').slice(0, 255),
-        Adjustment_External_Key__c: adjKey.slice(0, 250),
-        Compare_Key__c: compareKey.slice(0, 200)
+        Adjustment_External_Key__c: adjKey.slice(0, 250), Compare_Key__c: compareKey.slice(0, 200)
       });
     }
   }
-
-  // 5. Upsert metadata
   const allMetadata = (sheet.metadata || []).map(m => {
     const metaKey = `${sheetExternalKey}_${slugify(m.type)}_${slugify(m.label)}_${slugify(m.subLabel || 'X')}`;
     const compareKey = `${slugify(m.type)}_${slugify(m.label)}_${slugify(m.subLabel || 'X')}`;
@@ -423,39 +375,27 @@ async function upsertToSalesforce(sf, sheet, pdfBase64, fileName) {
     };
   });
 
-  // Composite collections upsert (200 max per call)
   await sfBulkUpsert(sf, allLines, 'Line_External_Key__c');
   await sfBulkUpsert(sf, allAdjustments, 'Adjustment_External_Key__c');
   await sfBulkUpsert(sf, allMetadata, 'Metadata_External_Key__c');
 
-  // 6. Attach the original PDF to the Rate_Sheet__c record
   await attachPdfToRecord(sf, sheetId, pdfBase64, fileName);
 
-  // 7. Update parent counts
   await sfPatch(sf, `/services/data/v62.0/sobjects/Rate_Sheet__c/${sheetId}`, {
     Total_Programs__c: sheet.programs.length,
     Total_Rate_Lines__c: allLines.length
   });
 
-  // 8. Auto-link Compare_To_Sheet__c to most recent prior sheet
   await linkPriorSheet(sf, sheetId, sheet.sheetDate);
 
-  return {
-    sheetId,
-    linesCount: allLines.length,
-    adjustmentsCount: allAdjustments.length,
-    metadataCount: allMetadata.length
-  };
+  return { sheetId, linesCount: allLines.length, adjustmentsCount: allAdjustments.length, metadataCount: allMetadata.length };
 }
 
 async function sfUpsert(sf, sobject, externalIdField, externalIdValue, body) {
   const url = `${sf.instanceUrl}/services/data/v62.0/sobjects/${sobject}/${externalIdField}/${encodeURIComponent(externalIdValue)}`;
   const r = await fetch(url, {
     method: 'PATCH',
-    headers: {
-      'Authorization': `Bearer ${sf.accessToken}`,
-      'Content-Type': 'application/json'
-    },
+    headers: { 'Authorization': `Bearer ${sf.accessToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
   const text = await r.text();
@@ -466,21 +406,14 @@ async function sfUpsert(sf, sobject, externalIdField, externalIdValue, body) {
 async function sfPatch(sf, path, body) {
   const r = await fetch(`${sf.instanceUrl}${path}`, {
     method: 'PATCH',
-    headers: {
-      'Authorization': `Bearer ${sf.accessToken}`,
-      'Content-Type': 'application/json'
-    },
+    headers: { 'Authorization': `Bearer ${sf.accessToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
-  if (!r.ok) {
-    const txt = await r.text();
-    throw new Error(`Patch failed: ${r.status} ${txt}`);
-  }
+  if (!r.ok) throw new Error(`Patch failed: ${r.status} ${await r.text()}`);
 }
 
 async function sfBulkUpsert(sf, records, externalIdField) {
   if (!records.length) return;
-  // Chunk into batches of 200 (Composite Collections upsert limit)
   const BATCH = 200;
   for (let i = 0; i < records.length; i += BATCH) {
     const chunk = records.slice(i, i + BATCH);
@@ -488,32 +421,22 @@ async function sfBulkUpsert(sf, records, externalIdField) {
     const url = `${sf.instanceUrl}/services/data/v62.0/composite/sobjects/${sobjectType}/${externalIdField}`;
     const r = await fetch(url, {
       method: 'PATCH',
-      headers: {
-        'Authorization': `Bearer ${sf.accessToken}`,
-        'Content-Type': 'application/json'
-      },
+      headers: { 'Authorization': `Bearer ${sf.accessToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ allOrNone: false, records: chunk })
     });
-    if (!r.ok) {
-      const txt = await r.text();
-      throw new Error(`Bulk upsert ${sobjectType} failed: ${r.status} ${txt}`);
-    }
+    if (!r.ok) throw new Error(`Bulk upsert ${sobjectType} failed: ${r.status} ${await r.text()}`);
     const results = await r.json();
     const errors = results.filter(x => x.success === false);
     if (errors.length > 0) {
-      console.warn(`${sobjectType} batch ${i}: ${errors.length} record errors`, errors.slice(0, 3));
+      console.warn(`${sobjectType} batch ${i}: ${errors.length} errors`, JSON.stringify(errors.slice(0, 3)));
     }
   }
 }
 
 async function attachPdfToRecord(sf, recordId, pdfBase64, fileName) {
-  // Create ContentVersion
   const cv = await fetch(`${sf.instanceUrl}/services/data/v62.0/sobjects/ContentVersion`, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${sf.accessToken}`,
-      'Content-Type': 'application/json'
-    },
+    headers: { 'Authorization': `Bearer ${sf.accessToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       Title: fileName.replace(/\.pdf$/i, ''),
       PathOnClient: fileName,
@@ -521,19 +444,12 @@ async function attachPdfToRecord(sf, recordId, pdfBase64, fileName) {
       FirstPublishLocationId: recordId
     })
   });
-  if (!cv.ok) {
-    const txt = await cv.text();
-    console.warn(`PDF attach failed: ${cv.status} ${txt}`);
-    return;
-  }
-  // First-publish link auto-creates the ContentDocumentLink
+  if (!cv.ok) console.warn(`PDF attach failed: ${cv.status} ${await cv.text()}`);
 }
 
 async function linkPriorSheet(sf, currentId, currentDate) {
-  // Find most recent prior sheet
   const q = `SELECT Id FROM Rate_Sheet__c WHERE Sheet_Date__c < ${currentDate} AND Status__c = 'Parsed' ORDER BY Sheet_Date__c DESC LIMIT 1`;
-  const url = `${sf.instanceUrl}/services/data/v62.0/query?q=${encodeURIComponent(q)}`;
-  const r = await fetch(url, {
+  const r = await fetch(`${sf.instanceUrl}/services/data/v62.0/query?q=${encodeURIComponent(q)}`, {
     headers: { 'Authorization': `Bearer ${sf.accessToken}` }
   });
   if (!r.ok) return;
@@ -549,18 +465,4 @@ async function linkPriorSheet(sf, currentId, currentDate) {
 function slugify(s) {
   if (!s) return 'X';
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 50);
-}
-
-function buildSheetKey(sheetDate, sheetTime) {
-  // Format: YYYY-MM-DD_HHMM
-  const time = (sheetTime || '0000').replace(/[^0-9]/g, '').padStart(4, '0').slice(0, 4);
-  return `${sheetDate}_${time}`;
-}
-
-function resp(status, body) {
-  return {
-    statusCode: status,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  };
 }
