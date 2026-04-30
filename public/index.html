@@ -4,11 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Cake Rate Sheet Parser</title>
+<script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f5f7; color: #1a1a1a; min-height: 100vh; padding: 24px; }
   .container { max-width: 720px; margin: 0 auto; }
-  header { background: white; border-radius: 12px; padding: 20px 24px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); display: flex; align-items: center; justify-content: space-between; }
+  header { background: white; border-radius: 12px; padding: 20px 24px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
   header h1 { font-size: 20px; font-weight: 600; color: #00a39a; }
   header .subtitle { font-size: 13px; color: #6b7280; margin-top: 2px; }
   .card { background: white; border-radius: 12px; padding: 24px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
@@ -39,6 +40,11 @@
   .stage.done { background: #f0fdf4; }
   .stage.error { background: #fef2f2; }
   .stage-detail { color: #6b7280; font-size: 12px; margin-left: auto; max-width: 50%; text-align: right; }
+  .page-grid { display: grid; grid-template-columns: repeat(11, 1fr); gap: 4px; margin-top: 8px; }
+  .page-cell { aspect-ratio: 1; border-radius: 3px; background: #e5e7eb; display: flex; align-items: center; justify-content: center; font-size: 9px; color: #6b7280; transition: all 0.2s; }
+  .page-cell.parsing { background: #00a39a; color: white; }
+  .page-cell.done { background: #10b981; color: white; }
+  .page-cell.failed { background: #dc2626; color: white; }
   .result { display: none; padding: 16px; background: #f0fdf4; border-left: 4px solid #10b981; border-radius: 6px; margin-top: 16px; }
   .result.error { background: #fef2f2; border-left-color: #dc2626; }
   .result.active { display: block; }
@@ -86,6 +92,7 @@
     <div class="progress-section" id="progress-section">
       <div class="progress-bar"><div class="progress-fill" id="progress-fill" style="width: 0%"></div></div>
       <div id="progress-stages"></div>
+      <div class="page-grid" id="page-grid"></div>
       <div class="elapsed" id="elapsed"></div>
     </div>
 
@@ -103,17 +110,8 @@
 <script>
 const PIN = '0429';
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
-const POLL_INTERVAL_MS = 3000;
-const POLL_TIMEOUT_MS = 12 * 60 * 1000;
-
-const STAGES = [
-  { id: 'Submitting', label: 'Uploading PDF' },
-  { id: 'Splitting', label: 'Splitting into pages' },
-  { id: 'Parsing',   label: 'Parsing rate data (Claude)' },
-  { id: 'Merging',   label: 'Merging parsed pages' },
-  { id: 'Upserting', label: 'Upserting to Salesforce' },
-  { id: 'Parsed',    label: 'Done' }
-];
+const PARSE_CONCURRENCY = 6;
+const MAX_RETRIES = 2;
 
 const pinInput = document.getElementById('pin-input');
 const pinError = document.getElementById('pin-error');
@@ -147,7 +145,6 @@ fileInput.addEventListener('change', (e) => { if (e.target.files.length > 0) han
 ['dragleave', 'drop'].forEach(evt => dropZone.addEventListener(evt, (e) => { e.preventDefault(); dropZone.classList.remove('dragover'); }));
 dropZone.addEventListener('drop', (e) => { if (e.dataTransfer.files.length > 0) handleFile(e.dataTransfer.files[0]); });
 
-let pollTimer = null;
 let elapsedTimer = null;
 
 async function handleFile(file) {
@@ -158,128 +155,225 @@ async function handleFile(file) {
   dropZone.classList.add('disabled');
   document.getElementById('result').classList.remove('active');
   document.getElementById('progress-section').classList.add('active');
+  document.getElementById('page-grid').innerHTML = '';
 
-  const now = new Date();
-  const sheetExternalKey = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
-
-  renderStages('Submitting', null);
   const startTime = Date.now();
   startElapsed(startTime);
 
-  try {
-    const base64 = await fileToBase64(file);
+  const stages = {
+    splitting: 'pending',
+    parsing: 'pending',
+    upserting: 'pending'
+  };
+  const counters = { parsed: 0, total: 0, failed: 0 };
 
-    const submitResp = await fetch('/.netlify/functions/parse-rate-sheet-background', {
+  try {
+    // Stage 1: Split PDF in browser
+    setStage(stages, 'splitting', 'active', counters);
+    const fileBuf = await file.arrayBuffer();
+    const pdfBase64Full = arrayBufferToBase64(fileBuf);
+    const pages = await splitPdfInBrowser(fileBuf);
+    counters.total = pages.length;
+    setStage(stages, 'splitting', 'done', counters, `${pages.length} pages`);
+
+    // Render page grid
+    renderPageGrid(pages.length);
+
+    // Stage 2: Parse pages in parallel
+    setStage(stages, 'parsing', 'active', counters);
+    const parsedPages = await parsePagesInParallel(pages, counters, stages);
+    setStage(stages, 'parsing', 'done', counters, `${counters.parsed - counters.failed}/${counters.total} parsed`);
+
+    // Merge
+    const mergedSheet = mergePages(parsedPages, file.name);
+    if (!mergedSheet.sheetDate) throw new Error('Could not extract sheet date from any page');
+
+    // Stage 3: Upsert
+    setStage(stages, 'upserting', 'active', counters, `${mergedSheet.programs.length} programs`);
+    const upsertResp = await fetch('/.netlify/functions/upsert-sheet', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileName: file.name, pdfBase64: base64, sheetExternalKey })
+      body: JSON.stringify({ sheet: mergedSheet, pdfBase64: pdfBase64Full, fileName: file.name })
     });
-
-    if (!submitResp.ok && submitResp.status !== 202) {
-      const err = await submitResp.json().catch(() => ({ error: 'Submit failed' }));
-      throw new Error(err.error || `HTTP ${submitResp.status}`);
+    if (!upsertResp.ok) {
+      const err = await upsertResp.json().catch(() => ({ error: 'Upsert failed' }));
+      throw new Error(err.error || `HTTP ${upsertResp.status}`);
     }
+    const upsertData = await upsertResp.json();
+    setStage(stages, 'upserting', 'done', counters, `${upsertData.linesCount} lines, ${upsertData.adjustmentsCount} adjustments`);
 
-    renderStages('Splitting', 'Job accepted, processing...');
-    await pollStatus(sheetExternalKey, startTime);
+    stopElapsed();
+    showResult({
+      success: true,
+      sheetDate: mergedSheet.sheetDate,
+      programs: upsertData.programsCount,
+      lines: upsertData.linesCount,
+      adjustments: upsertData.adjustmentsCount,
+      sheetId: upsertData.sheetId
+    });
+    loadRecent();
+    dropZone.classList.remove('disabled');
+    fileInput.value = '';
+    fileInfo.textContent = '';
   } catch (err) {
     console.error(err);
-    renderStages('Failed', err.message);
+    const activeStage = Object.keys(stages).find(k => stages[k] === 'active');
+    if (activeStage) setStage(stages, activeStage, 'error', counters, err.message);
     showResult({ success: false, error: err.message });
     dropZone.classList.remove('disabled');
     stopElapsed();
   }
 }
 
-async function pollStatus(sheetExternalKey, startTime) {
-  return new Promise((resolve, reject) => {
-    let attempts = 0;
-    pollTimer = setInterval(async () => {
-      attempts++;
-      if (Date.now() - startTime > POLL_TIMEOUT_MS) {
-        clearInterval(pollTimer);
-        stopElapsed();
-        reject(new Error('Timeout waiting for parse to complete (12 min)'));
-        return;
-      }
+async function splitPdfInBrowser(arrayBuffer) {
+  const { PDFDocument } = PDFLib;
+  const sourceDoc = await PDFDocument.load(arrayBuffer);
+  const pageCount = sourceDoc.getPageCount();
+  const pages = [];
+  for (let i = 0; i < pageCount; i++) {
+    const newDoc = await PDFDocument.create();
+    const [copiedPage] = await newDoc.copyPages(sourceDoc, [i]);
+    newDoc.addPage(copiedPage);
+    const newBytes = await newDoc.save();
+    pages.push({
+      pageNumber: i + 1,
+      base64: uint8ArrayToBase64(newBytes)
+    });
+  }
+  return pages;
+}
+
+async function parsePagesInParallel(pages, counters, stages) {
+  const results = new Array(pages.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < pages.length) {
+      const idx = cursor++;
+      const page = pages[idx];
+      markPageCell(page.pageNumber, 'parsing');
       try {
-        const r = await fetch(`/.netlify/functions/parse-status?key=${encodeURIComponent(sheetExternalKey)}`);
-        if (!r.ok) return;
-        const data = await r.json();
-
-        if (data.status === 'NotFound') {
-          if (attempts > 10) renderStages('Submitting', 'Waiting for job to start...');
-          return;
-        }
-
-        renderStages(data.status, data.detail);
-
-        if (data.status === 'Parsed') {
-          clearInterval(pollTimer);
-          stopElapsed();
-          showResult({
-            success: true,
-            sheetDate: data.sheetDate,
-            programs: data.totalPrograms,
-            lines: data.totalLines,
-            sheetId: data.sheetId
-          });
-          loadRecent();
-          dropZone.classList.remove('disabled');
-          fileInput.value = '';
-          fileInfo.textContent = '';
-          resolve();
-        } else if (data.status === 'Failed') {
-          clearInterval(pollTimer);
-          stopElapsed();
-          showResult({ success: false, error: data.detail || 'Parse failed' });
-          dropZone.classList.remove('disabled');
-          reject(new Error(data.detail || 'Parse failed'));
-        }
-      } catch (e) {
-        console.warn('Poll error (will retry):', e);
+        const result = await parsePageWithRetry(page);
+        results[idx] = result;
+        markPageCell(page.pageNumber, 'done');
+        counters.parsed++;
+      } catch (err) {
+        console.error(`Page ${page.pageNumber} failed:`, err);
+        results[idx] = { pageNumber: page.pageNumber, error: err.message, programs: [] };
+        markPageCell(page.pageNumber, 'failed');
+        counters.parsed++;
+        counters.failed++;
       }
-    }, POLL_INTERVAL_MS);
-  });
-}
-
-function pad(n) { return String(n).padStart(2, '0'); }
-
-function fileToBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.split(',')[1]);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
-function renderStages(currentStatus, detail) {
-  const idx = STAGES.findIndex(s => s.id === currentStatus);
-  const errored = currentStatus === 'Failed';
-
-  let html = STAGES.map((s, i) => {
-    let statusClass = 'pending';
-    let icon = '○';
-    if (idx === -1) {
-    } else if (i < idx) {
-      statusClass = 'done'; icon = '✓';
-    } else if (i === idx) {
-      statusClass = 'active'; icon = '⋯';
-      if (s.id === 'Parsed') { statusClass = 'done'; icon = '✓'; }
+      // Live-update detail
+      setStage(stages, 'parsing', 'active', counters, `${counters.parsed}/${counters.total} pages`);
     }
-    const detailHtml = (i === idx && detail) ? `<div class="stage-detail">${escapeHtml(detail)}</div>` : '';
-    return `<div class="stage ${statusClass}"><div class="stage-icon">${icon}</div><div>${s.label}</div>${detailHtml}</div>`;
-  }).join('');
-
-  if (errored) {
-    html += `<div class="stage error"><div class="stage-icon">✕</div><div>Failed</div><div class="stage-detail">${escapeHtml(detail || '')}</div></div>`;
   }
 
-  document.getElementById('progress-stages').innerHTML = html;
+  await Promise.all(Array.from({ length: PARSE_CONCURRENCY }, worker));
+  return results;
+}
 
-  const pct = idx === -1 ? 5 : Math.min(100, ((idx + 1) / STAGES.length) * 100);
-  document.getElementById('progress-fill').style.width = `${pct}%`;
+async function parsePageWithRetry(page) {
+  let lastErr;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const r = await fetch('/.netlify/functions/parse-page', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pageNumber: page.pageNumber, pageBase64: page.base64 })
+      });
+      if (!r.ok) {
+        const errBody = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+        throw new Error(errBody.error || `HTTP ${r.status}`);
+      }
+      return await r.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_RETRIES) {
+        await new Promise(res => setTimeout(res, 2000 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+function mergePages(parsedPages, fileName) {
+  const sheet = { sheetDate: null, sheetTime: null, lockCutOff: null, fileName, metadata: [], programs: [] };
+  for (const page of parsedPages) {
+    if (page.error) continue;
+    if (!sheet.sheetDate && page.sheetDate) sheet.sheetDate = page.sheetDate;
+    if (!sheet.sheetTime && page.sheetTime) sheet.sheetTime = page.sheetTime;
+    if (!sheet.lockCutOff && page.lockCutOff) sheet.lockCutOff = page.lockCutOff;
+    if (Array.isArray(page.metadata)) sheet.metadata.push(...page.metadata);
+    if (Array.isArray(page.programs)) {
+      page.programs.forEach(p => sheet.programs.push({ ...p, pageNumber: page.pageNumber }));
+    }
+  }
+  return sheet;
+}
+
+function arrayBufferToBase64(buf) {
+  let binary = '';
+  const bytes = new Uint8Array(buf);
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function uint8ArrayToBase64(arr) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < arr.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function setStage(stages, key, status, counters, detail) {
+  stages[key] = status;
+  renderStages(stages, counters, key, detail);
+}
+
+function renderStages(stages, counters, currentKey, detail) {
+  const labels = {
+    splitting: 'Splitting PDF in browser',
+    parsing: 'Parsing pages (Claude)',
+    upserting: 'Upserting to Salesforce'
+  };
+  const order = ['splitting', 'parsing', 'upserting'];
+  let html = '';
+  let doneCount = 0;
+  for (const k of order) {
+    const s = stages[k];
+    let icon = '○';
+    let cls = 'pending';
+    if (s === 'done') { icon = '✓'; cls = 'done'; doneCount++; }
+    else if (s === 'active') { icon = '⋯'; cls = 'active'; }
+    else if (s === 'error') { icon = '✕'; cls = 'error'; }
+    const detailHtml = (k === currentKey && detail) ? `<div class="stage-detail">${escapeHtml(detail)}</div>` : '';
+    html += `<div class="stage ${cls}"><div class="stage-icon">${icon}</div><div>${labels[k]}</div>${detailHtml}</div>`;
+  }
+  document.getElementById('progress-stages').innerHTML = html;
+  const pct = (doneCount / order.length) * 100 + (Object.values(stages).some(s => s === 'active') ? (100 / order.length / 2) : 0);
+  document.getElementById('progress-fill').style.width = `${Math.min(100, pct)}%`;
+}
+
+function renderPageGrid(count) {
+  const grid = document.getElementById('page-grid');
+  let html = '';
+  for (let i = 1; i <= count; i++) {
+    html += `<div class="page-cell" id="page-cell-${i}">${i}</div>`;
+  }
+  grid.innerHTML = html;
+}
+
+function markPageCell(pageNum, status) {
+  const cell = document.getElementById(`page-cell-${pageNum}`);
+  if (cell) {
+    cell.className = `page-cell ${status}`;
+  }
 }
 
 function escapeHtml(s) {
@@ -308,7 +402,7 @@ function showResult(r) {
       <div class="result-stats">
         <div class="stat"><div class="stat-label">Programs</div><div class="stat-value">${r.programs || 0}</div></div>
         <div class="stat"><div class="stat-label">Rate Lines</div><div class="stat-value">${r.lines || 0}</div></div>
-        <div class="stat"><div class="stat-label">Sheet ID</div><div class="stat-value" style="font-size:11px;font-family:monospace;">${(r.sheetId || '').slice(0,15)}...</div></div>
+        <div class="stat"><div class="stat-label">Adjustments</div><div class="stat-value">${r.adjustments || 0}</div></div>
       </div>
     `;
   } else {

@@ -5,17 +5,14 @@
 [functions]
   node_bundler = "esbuild"
 
-# Background functions automatically get 15 min timeout (filename ends with -background)
-# Sync functions get 10s default, max 26s on Pro
-
 [[redirects]]
-  from = "/api/parse"
-  to = "/.netlify/functions/parse-rate-sheet-background"
+  from = "/api/parse-page"
+  to = "/.netlify/functions/parse-page"
   status = 200
 
 [[redirects]]
-  from = "/api/status"
-  to = "/.netlify/functions/parse-status"
+  from = "/api/upsert"
+  to = "/.netlify/functions/upsert-sheet"
   status = 200
 
 [[redirects]]
